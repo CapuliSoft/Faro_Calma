@@ -62,7 +62,7 @@ class CockroachCanvas extends StatefulWidget {
 }
 
 class CockroachCanvasState extends State<CockroachCanvas>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _animController;
   final List<Cockroach> _roaches = [];
   final List<CockroachSplat> _splats = [];
@@ -76,6 +76,7 @@ class CockroachCanvasState extends State<CockroachCanvas>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _animController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 1),
@@ -90,7 +91,23 @@ class CockroachCanvasState extends State<CockroachCanvas>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _animController.stop();
+      _audioPlayer.pause().catchError((_) {});
+    } else if (state == AppLifecycleState.resumed) {
+      if (!_animController.isAnimating) {
+        _animController.repeat();
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _animController.dispose();
     _audioPlayer.dispose();
     super.dispose();

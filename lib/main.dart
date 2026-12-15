@@ -4,12 +4,14 @@ import 'core/theme/app_theme.dart';
 import 'core/theme/theme_controller.dart';
 import 'core/i18n/locale_controller.dart';
 import 'features/home/presentation/screens/app_shell.dart';
+import 'package:gtc6/core/notifications/background_notification_service.dart';
 import 'package:gtc6/features/progress/domain/services/progress_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ProgressService.instance.init();
   await LocaleController.instance.loadLocale();
+  await BackgroundNotificationService.instance.init();
   runApp(const MyApp());
 }
 

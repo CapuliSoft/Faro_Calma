@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:gtc6/core/notifications/background_notification_service.dart';
 import 'package:gtc6/features/sound_therapy/domain/services/sound_therapy_engine.dart';
 import 'package:gtc6/features/sound_therapy/domain/models/sound_therapy_models.dart';
 import 'package:gtc6/features/progress/domain/services/progress_service.dart';
@@ -16,10 +17,12 @@ class SoundTherapyPlayerScreen extends StatefulWidget {
 }
 
 class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late SoundTherapyEngine _engine;
   Duration _remaining = Duration.zero;
   bool _isPaused = false;
+  bool _wentToBackground = false;
+  bool _showReturnBanner = false;
   late final DateTime _startTime;
   bool _sessionLogged = false;
 
@@ -31,6 +34,7 @@ class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startTime = DateTime.now();
     _engine = createSoundTherapyEngine();
     _remaining = widget.config.duration;
@@ -46,6 +50,7 @@ class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
     });
 
     _engine.onCompleted.then((_) {
+      BackgroundNotificationService.instance.cancelSoundTherapyNotification();
       if (!mounted) return;
       ProgressService.instance.recordSession(
         'sound_therapy',
@@ -55,11 +60,38 @@ class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
       _showCompletedDialog();
     });
 
+    BackgroundNotificationService.instance.requestPermissionIfNeeded();
     _startSession();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (!_isPaused && !_sessionLogged) {
+        _wentToBackground = true;
+        final isEs = Localizations.localeOf(context).languageCode == 'es';
+        BackgroundNotificationService.instance
+            .showSoundTherapyBackgroundNotification(
+              frequencyTitle: widget.config.frequency.title,
+              isSpanish: isEs,
+            );
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      BackgroundNotificationService.instance.cancelSoundTherapyNotification();
+      if (_wentToBackground) {
+        _wentToBackground = false;
+        if (!_isPaused && mounted) {
+          setState(() => _showReturnBanner = true);
+        }
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    BackgroundNotificationService.instance.cancelSoundTherapyNotification();
     if (!_sessionLogged) {
       final double elapsedMinutes =
           DateTime.now().difference(_startTime).inSeconds / 60.0;
@@ -86,11 +118,18 @@ class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
       await _engine.resume();
     } else {
       await _engine.pause();
+      await BackgroundNotificationService.instance
+          .cancelSoundTherapyNotification();
     }
-    setState(() => _isPaused = !_isPaused);
+    setState(() {
+      _isPaused = !_isPaused;
+      if (_isPaused) _showReturnBanner = false;
+    });
   }
 
   Future<void> _stopSession() async {
+    await BackgroundNotificationService.instance
+        .cancelSoundTherapyNotification();
     await _engine.stop();
     if (mounted) Navigator.of(context).pop();
   }
@@ -146,6 +185,7 @@ class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
           child: Column(
             children: [
               _buildTopBar(),
+              if (_showReturnBanner) _buildBackgroundNoticeBanner(),
               const Spacer(),
               _buildPulsingCircle(config),
               const SizedBox(height: 32),
@@ -177,6 +217,46 @@ class _SoundTherapyPlayerScreenState extends State<SoundTherapyPlayerScreen>
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildBackgroundNoticeBanner() {
+    final isEs = Localizations.localeOf(context).languageCode == 'es';
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.25)),
+      ),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.notifications_active_outlined,
+            color: Colors.white,
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              isEs
+                  ? 'El audio siguió activo en segundo plano. Puedes pausarlo o detenerlo con los botones de abajo.'
+                  : 'Audio kept playing in the background. Use the controls below to pause or stop it.',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.95),
+                fontSize: 12.5,
+              ),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close, color: Colors.white70, size: 18),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(),
+            onPressed: () => setState(() => _showReturnBanner = false),
+          ),
+        ],
       ),
     );
   }

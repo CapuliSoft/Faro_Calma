@@ -35,7 +35,7 @@ subprojects {
     subproject.afterEvaluate {
         subproject.plugins.withId("com.android.library") {
             subproject.extensions.configure<LibraryExtension>("android") {
-                compileSdk = 34
+                compileSdk = 36
             }
         }
     }
