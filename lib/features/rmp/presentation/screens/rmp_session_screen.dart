@@ -17,10 +17,11 @@ class RmpSessionScreen extends StatefulWidget {
 }
 
 class _RmpSessionScreenState extends State<RmpSessionScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   int _groupIndex = 0;
   bool _isTension = true;
   bool _isPaused = false;
+  bool _pausedByLifecycle = false;
   late int _secondsLeft;
   late int _secondsPerPhase;
 
@@ -33,6 +34,7 @@ class _RmpSessionScreenState extends State<RmpSessionScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startTime = DateTime.now();
     _secondsPerPhase = widget.config.secondsPerPhase;
     _secondsLeft = _secondsPerPhase;
@@ -47,7 +49,31 @@ class _RmpSessionScreenState extends State<RmpSessionScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      if (!_isPaused) {
+        _pausedByLifecycle = true;
+        _isPaused = true;
+      }
+      _pulseController.stop();
+      _audioPlayer.pause().catchError((_) {});
+    } else if (state == AppLifecycleState.resumed) {
+      if (_pausedByLifecycle) {
+        _pausedByLifecycle = false;
+        _isPaused = false;
+        if (!_pulseController.isAnimating) {
+          _pulseController.repeat(reverse: true);
+        }
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _pulseController.dispose();
     _audioPlayer.dispose();

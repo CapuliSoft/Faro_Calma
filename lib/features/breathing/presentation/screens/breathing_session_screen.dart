@@ -27,7 +27,7 @@ class BreathingSessionScreen extends StatefulWidget {
 }
 
 class _BreathingSessionScreenState extends State<BreathingSessionScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late AnimationController _pulseController;
   final AudioPlayer _audioPlayer = AudioPlayer();
   Timer? _timer;
@@ -37,6 +37,7 @@ class _BreathingSessionScreenState extends State<BreathingSessionScreen>
   late int _phaseSecondsLeft;
   late int _phaseTotalSeconds;
   bool _isPaused = false;
+  bool _pausedByLifecycle = false;
   late final DateTime _startTime;
   bool _sessionLogged = false;
 
@@ -45,6 +46,7 @@ class _BreathingSessionScreenState extends State<BreathingSessionScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startTime = DateTime.now();
     _phaseTotalSeconds = _currentPhase.durationSeconds;
     _phaseSecondsLeft = _phaseTotalSeconds;
@@ -59,7 +61,31 @@ class _BreathingSessionScreenState extends State<BreathingSessionScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      if (!_isPaused) {
+        _pausedByLifecycle = true;
+        _isPaused = true;
+      }
+      _pulseController.stop();
+      _audioPlayer.pause().catchError((_) {});
+    } else if (state == AppLifecycleState.resumed) {
+      if (_pausedByLifecycle) {
+        _pausedByLifecycle = false;
+        _isPaused = false;
+        if (!_pulseController.isAnimating) {
+          _pulseController.repeat();
+        }
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _pulseController.dispose();
     _audioPlayer.dispose();

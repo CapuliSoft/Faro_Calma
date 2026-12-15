@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:audioplayers/audioplayers.dart';
@@ -20,7 +19,9 @@ class Ball {
     this.opacity = 1.0,
   });
 
-  void updatePhysics(Size bounds, double gravity, double friction) {
+  /// Updates ball physics and returns `true` if the ball hit the bottom or
+  /// side boundary and should be removed.
+  bool updatePhysics(Size bounds, double gravity, double friction) {
     // Apply gravity
     velocity = Offset(velocity.dx, velocity.dy + gravity);
 
@@ -30,32 +31,34 @@ class Ball {
     // Update position
     position += velocity;
 
-    // Collision with left and right walls
-    if (position.dx - radius < 0) {
-      position = Offset(radius, position.dy);
-      velocity = Offset(
-        -velocity.dx * 0.8,
-        velocity.dy,
-      ); // Bounce with energy loss
-    } else if (position.dx + radius > bounds.width) {
-      position = Offset(bounds.width - radius, position.dy);
-      velocity = Offset(-velocity.dx * 0.8, velocity.dy);
+    // Remove ball when it reaches left, right, or bottom screen limit
+    if (position.dx - radius <= 0 ||
+        position.dx + radius >= bounds.width ||
+        position.dy + radius >= bounds.height) {
+      return true;
     }
 
-    // Collision with top and bottom walls
+    // Bounce off top wall
     if (position.dy - radius < 0) {
       position = Offset(position.dx, radius);
       velocity = Offset(velocity.dx, -velocity.dy * 0.8);
-    } else if (position.dy + radius > bounds.height) {
-      position = Offset(position.dx, bounds.height - radius);
-      velocity = Offset(velocity.dx, -velocity.dy * 0.8);
-
-      // Stop ball from sinking due to gravity
-      if (velocity.dy.abs() < 0.2) {
-        velocity = Offset(velocity.dx, 0);
-      }
     }
+
+    return false;
   }
+}
+
+class _PopEffect {
+  final Offset position;
+  final double startRadius;
+  final Color color;
+  double progress;
+
+  _PopEffect({
+    required this.position,
+    required this.startRadius,
+    required this.color,
+  }) : progress = 0.0;
 }
 
 class BouncingBallsCanvas extends StatefulWidget {
@@ -66,42 +69,59 @@ class BouncingBallsCanvas extends StatefulWidget {
 }
 
 class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  static const int _maxBalls = 35;
+  static const int _audioPoolSize = 3;
+  static const Duration _soundCooldown = Duration(milliseconds: 80);
+
   late AnimationController _controller;
   final List<Ball> _balls = [];
+  final List<_PopEffect> _popEffects = [];
   final Random _random = Random();
 
+  Size _canvasSize = Size.zero;
   double _gravity = 0.3;
   final double _friction = 0.99;
   bool _useGravity = true;
   bool _soundEnabled = true;
+  bool _isAppInBackground = false;
 
-  late final AudioPlayer _audioPlayer;
+  final List<AudioPlayer> _audioPool = [];
+  final List<Uint8List> _cachedBubbleWavs = [];
+  int _nextPlayerIndex = 0;
+  DateTime _lastSoundTime = DateTime.fromMillisecondsSinceEpoch(0);
 
-  // ── Bubble sound synthesis ──────────────────────────────────────
+  // ── Pre-cached bubble sound synthesis ───────────────────────────
 
-  /// Generates a short bubble-pop WAV in memory and plays it.
-  /// The sound is a sine wave that quickly rises in frequency (like a bubble).
-  Future<void> _playBubble() async {
-    if (!_soundEnabled) return;
+  void _initAudioPool() {
+    for (int i = 0; i < _audioPoolSize; i++) {
+      final player = AudioPlayer();
+      player.setReleaseMode(ReleaseMode.stop);
+      _audioPool.add(player);
+    }
+
+    // Pre-generate 5 pitch-varied bubble WAVs using sine-sweep synthesis
+    // once so tapping/dragging never blocks the UI thread.
+    const pitches = [420.0, 520.0, 620.0, 740.0, 860.0];
+    for (final baseFreq in pitches) {
+      _cachedBubbleWavs.add(_buildBubbleWav(baseFreq));
+    }
+  }
+
+  Uint8List _buildBubbleWav(double baseFreq) {
     const int sampleRate = 22050;
-    const int durationMs = 80;
+    const int durationMs = 90;
     const int numSamples = sampleRate * durationMs ~/ 1000;
-
-    // Random pitch variation: 400 Hz - 900 Hz
-    final double baseFreq = 400 + _random.nextDouble() * 500;
 
     final ByteData pcm = ByteData(numSamples * 2);
     for (int i = 0; i < numSamples; i++) {
       final double t = i / sampleRate;
-      // Frequency sweep upward
       final double freq =
           baseFreq + (baseFreq * 1.5) * (t / (durationMs / 1000));
-      // Envelope: quick attack, fast decay
       final double envelope =
           (1.0 - (i / numSamples)) *
           (i < numSamples * 0.1 ? i / (numSamples * 0.1) : 1.0);
-      final double sample = sin(2 * pi * freq * t) * envelope * 0.6;
+      final double sample = sin(2 * pi * freq * t) * envelope * 0.7;
       pcm.setInt16(
         i * 2,
         (sample * 32767).round().clamp(-32768, 32767),
@@ -109,94 +129,130 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
       );
     }
 
-    // Build a minimal PCM WAV header (44 bytes)
     final int dataSize = numSamples * 2;
     final ByteData header = ByteData(44);
-    // RIFF chunk
     header.setUint8(0, 0x52);
-    header.setUint8(1, 0x49); // 'RI'
+    header.setUint8(1, 0x49);
     header.setUint8(2, 0x46);
-    header.setUint8(3, 0x46); // 'FF'
-    header.setUint32(4, 36 + dataSize, Endian.little); // ChunkSize
+    header.setUint8(3, 0x46);
+    header.setUint32(4, 36 + dataSize, Endian.little);
     header.setUint8(8, 0x57);
-    header.setUint8(9, 0x41); // 'WA'
+    header.setUint8(9, 0x41);
     header.setUint8(10, 0x56);
-    header.setUint8(11, 0x45); // 'VE'
-    // fmt sub-chunk
+    header.setUint8(11, 0x45);
     header.setUint8(12, 0x66);
-    header.setUint8(13, 0x6D); // 'fm'
+    header.setUint8(13, 0x6D);
     header.setUint8(14, 0x74);
-    header.setUint8(15, 0x20); // 't '
-    header.setUint32(16, 16, Endian.little); // Subchunk1Size
-    header.setUint16(20, 1, Endian.little); // AudioFormat PCM
-    header.setUint16(22, 1, Endian.little); // NumChannels mono
-    header.setUint32(24, sampleRate, Endian.little); // SampleRate
-    header.setUint32(28, sampleRate * 2, Endian.little); // ByteRate
-    header.setUint16(32, 2, Endian.little); // BlockAlign
-    header.setUint16(34, 16, Endian.little); // BitsPerSample
-    // data sub-chunk
+    header.setUint8(15, 0x20);
+    header.setUint32(16, 16, Endian.little);
+    header.setUint16(20, 1, Endian.little);
+    header.setUint16(22, 1, Endian.little);
+    header.setUint32(24, sampleRate, Endian.little);
+    header.setUint32(28, sampleRate * 2, Endian.little);
+    header.setUint16(32, 2, Endian.little);
+    header.setUint16(34, 16, Endian.little);
     header.setUint8(36, 0x64);
-    header.setUint8(37, 0x61); // 'da'
+    header.setUint8(37, 0x61);
     header.setUint8(38, 0x74);
-    header.setUint8(39, 0x61); // 'ta'
-    header.setUint32(40, dataSize, Endian.little); // Subchunk2Size
+    header.setUint8(39, 0x61);
+    header.setUint32(40, dataSize, Endian.little);
 
     final Uint8List wav = Uint8List(44 + dataSize);
     wav.setRange(0, 44, header.buffer.asUint8List());
     wav.setRange(44, 44 + dataSize, pcm.buffer.asUint8List());
+    return wav;
+  }
 
-    final String b64 = base64Encode(wav);
-    await _audioPlayer.play(BytesSource(base64Decode(b64)), volume: 0.4);
+  void _playBubble() {
+    if (!_soundEnabled || _isAppInBackground || _cachedBubbleWavs.isEmpty) {
+      return;
+    }
+
+    final now = DateTime.now();
+    if (now.difference(_lastSoundTime) < _soundCooldown) {
+      return;
+    }
+    _lastSoundTime = now;
+
+    final player = _audioPool[_nextPlayerIndex];
+    _nextPlayerIndex = (_nextPlayerIndex + 1) % _audioPool.length;
+    final wav = _cachedBubbleWavs[_random.nextInt(_cachedBubbleWavs.length)];
+
+    player.play(BytesSource(wav), volume: 0.65).catchError((_) {});
+  }
+
+  void _stopAllAudio() {
+    for (final player in _audioPool) {
+      player.stop().catchError((_) {});
+    }
   }
 
   @override
   void initState() {
     super.initState();
-    _audioPlayer = AudioPlayer();
+    WidgetsBinding.instance.addObserver(this);
+    _initAudioPool();
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 1),
     )..addListener(_updatePhysics);
     _controller.repeat();
-
-    // Spawn some initial balls
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _spawnInitialBalls();
-    });
   }
 
-  void _spawnInitialBalls() {
-    final Size size = MediaQuery.of(context).size;
-    final List<Color> colors = SensoryColors.gameColors;
-
-    for (int i = 0; i < 15; i++) {
-      _balls.add(
-        Ball(
-          position: Offset(
-            _random.nextDouble() * (size.width - 60) + 30,
-            _random.nextDouble() * (size.height * 0.5) + 50,
-          ),
-          velocity: Offset(
-            (_random.nextDouble() - 0.5) * 8,
-            (_random.nextDouble() - 0.5) * 8,
-          ),
-          radius: _random.nextDouble() * 20 + 20, // Radius between 20 and 40
-          color: colors[_random.nextInt(colors.length)],
-        ),
-      );
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _isAppInBackground = true;
+      _controller.stop();
+      _stopAllAudio();
+    } else if (state == AppLifecycleState.resumed) {
+      _isAppInBackground = false;
+      if (!_controller.isAnimating) {
+        _controller.repeat();
+      }
     }
   }
 
   void _updatePhysics() {
-    final Size size = MediaQuery.of(context).size;
+    if (_isAppInBackground || _canvasSize.isEmpty) return;
+    if (_balls.isEmpty && _popEffects.isEmpty) return;
 
     setState(() {
-      for (int i = 0; i < _balls.length; i++) {
-        _balls[i].updatePhysics(size, _useGravity ? _gravity : 0.0, _friction);
+      final double g = _useGravity ? _gravity : 0.0;
 
-        // Handle ball-to-ball collisions
+      for (int i = _balls.length - 1; i >= 0; i--) {
+        final ball = _balls[i];
+        final hitEdge = ball.updatePhysics(_canvasSize, g, _friction);
+        if (hitEdge) {
+          _popEffects.add(
+            _PopEffect(
+              position: Offset(
+                ball.position.dx.clamp(ball.radius, _canvasSize.width - ball.radius),
+                ball.position.dy.clamp(ball.radius, _canvasSize.height - ball.radius),
+              ),
+              startRadius: ball.radius,
+              color: ball.color,
+            ),
+          );
+          _balls.removeAt(i);
+        }
+      }
+
+      // Handle ball-to-ball collisions
+      for (int i = 0; i < _balls.length; i++) {
         for (int j = i + 1; j < _balls.length; j++) {
           _checkBallCollision(_balls[i], _balls[j]);
+        }
+      }
+
+      // Advance pop animations
+      for (int i = _popEffects.length - 1; i >= 0; i--) {
+        _popEffects[i].progress += 0.08;
+        if (_popEffects[i].progress >= 1.0) {
+          _popEffects.removeAt(i);
         }
       }
     });
@@ -209,7 +265,6 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
     final double minDistance = b1.radius + b2.radius;
 
     if (distance < minDistance) {
-      // Overlap resolution
       final double overlap = minDistance - distance;
       final double divisor = distance == 0 ? 0.001 : distance;
       final Offset normal = Offset(dx / divisor, dy / divisor);
@@ -217,24 +272,15 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
       b1.position -= normal * (overlap * 0.5);
       b2.position += normal * (overlap * 0.5);
 
-      // Elastic collision physics
-      // Relative velocity
       final Offset relativeVelocity = b2.velocity - b1.velocity;
-      // Velocity along normal
       final double velAlongNormal =
           relativeVelocity.dx * normal.dx + relativeVelocity.dy * normal.dy;
 
-      // Do not resolve if velocities are separating
       if (velAlongNormal < 0) {
-        // Restitution (elasticity coefficient)
         const double restitution = 0.85;
-
-        // Calculate impulse scalar
         double impulse = -(1 + restitution) * velAlongNormal;
-        impulse /=
-            (1 / b1.radius + 1 / b2.radius); // Mass is proportional to radius
+        impulse /= (1 / b1.radius + 1 / b2.radius);
 
-        // Apply impulse
         final Offset impulseVector = normal * impulse;
         b1.velocity -= impulseVector * (1 / b1.radius);
         b2.velocity += impulseVector * (1 / b2.radius);
@@ -243,25 +289,34 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
   }
 
   void _addBall(Offset touchPosition) {
+    if (_canvasSize.isEmpty) return;
+
+    final double radius = _random.nextDouble() * 20 + 20;
+    // Clamp spawn position inside canvas so it doesn't pop immediately on tap
+    final Offset safePos = Offset(
+      touchPosition.dx.clamp(radius + 2, max(radius + 2, _canvasSize.width - radius - 2)),
+      touchPosition.dy.clamp(radius + 2, max(radius + 2, _canvasSize.height - radius - 2)),
+    );
+
     final List<Color> colors = SensoryColors.gameColors;
     setState(() {
       _balls.add(
         Ball(
-          position: touchPosition,
+          position: safePos,
           velocity: Offset(
             (_random.nextDouble() - 0.5) * 12,
             (_random.nextDouble() - 0.5) * 12,
           ),
-          radius: _random.nextDouble() * 20 + 20,
+          radius: radius,
           color: colors[_random.nextInt(colors.length)],
         ),
       );
 
-      if (_balls.length > 40) {
+      if (_balls.length > _maxBalls) {
         _balls.removeAt(0);
       }
     });
-    _playBubble(); // 🫧 bubble pop sound
+    _playBubble();
   }
 
   void _handleTap(TapUpDetails details) {
@@ -269,7 +324,6 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
   }
 
   void _handleDrag(DragUpdateDetails details) {
-    // Only spawn balls occasionally during drag to avoid oversaturation
     if (_random.nextDouble() < 0.25) {
       _addBall(details.localPosition);
     }
@@ -278,13 +332,17 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
   void _clearBalls() {
     setState(() {
       _balls.clear();
+      _popEffects.clear();
     });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller.dispose();
-    _audioPlayer.dispose();
+    for (final player in _audioPool) {
+      player.dispose();
+    }
     super.dispose();
   }
 
@@ -335,8 +393,10 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
                         tooltip: _soundEnabled
                             ? (isEs ? 'Silenciar sonido' : 'Mute sound')
                             : (isEs ? 'Activar sonido' : 'Unmute sound'),
-                        onPressed: () =>
-                            setState(() => _soundEnabled = !_soundEnabled),
+                        onPressed: () {
+                          setState(() => _soundEnabled = !_soundEnabled);
+                          if (!_soundEnabled) _stopAllAudio();
+                        },
                       ),
                       IconButton(
                         icon: const Icon(Icons.refresh_rounded),
@@ -381,16 +441,24 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
 
         // Interaction Canvas
         Expanded(
-          child: GestureDetector(
-            onTapUp: _handleTap,
-            onPanUpdate: _handleDrag,
-            child: Container(
-              color: Colors.transparent,
-              child: CustomPaint(
-                size: Size.infinite,
-                painter: BallsPainter(balls: _balls),
-              ),
-            ),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              _canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
+              return ClipRect(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapUp: _handleTap,
+                  onPanUpdate: _handleDrag,
+                  child: CustomPaint(
+                    size: _canvasSize,
+                    painter: BallsPainter(
+                      balls: _balls,
+                      popEffects: _popEffects,
+                    ),
+                  ),
+                ),
+              );
+            },
           ),
         ),
 
@@ -416,48 +484,61 @@ class _BouncingBallsCanvasState extends State<BouncingBallsCanvas>
 
 class BallsPainter extends CustomPainter {
   final List<Ball> balls;
+  final List<_PopEffect> popEffects;
 
-  BallsPainter({required this.balls});
+  final Paint _glowPaint = Paint()..style = PaintingStyle.fill;
+  final Paint _fillPaint = Paint()..style = PaintingStyle.fill;
+  final Paint _highlightPaint = Paint()
+    ..color = Colors.white.withValues(alpha: 0.4)
+    ..style = PaintingStyle.fill;
+  final Paint _borderPaint = Paint()
+    ..color = Colors.white.withValues(alpha: 0.6)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.5;
+  final Paint _popPaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 2.0;
+
+  BallsPainter({required this.balls, required this.popEffects});
 
   @override
   void paint(Canvas canvas, Size size) {
     for (final ball in balls) {
-      // Glow/Shadow effect
-      final Paint shadowPaint = Paint()
-        ..color = ball.color.withValues(alpha: 0.15)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8);
-      canvas.drawCircle(ball.position, ball.radius + 4, shadowPaint);
+      // Soft outer halo (no expensive MaskFilter.blur per frame)
+      _glowPaint.color = ball.color.withValues(alpha: 0.16);
+      canvas.drawCircle(ball.position, ball.radius + 4, _glowPaint);
 
       // Main ball body
-      final Paint fillPaint = Paint()
-        ..color = ball.color.withValues(alpha: 0.95)
-        ..style = PaintingStyle.fill;
-      canvas.drawCircle(ball.position, ball.radius, fillPaint);
+      _fillPaint.color = ball.color.withValues(alpha: 0.95);
+      canvas.drawCircle(ball.position, ball.radius, _fillPaint);
 
       // Highlight for 3D look (soft bubble effect)
-      final Paint highlightPaint = Paint()
-        ..color = Colors.white.withValues(alpha: 0.4)
-        ..style = PaintingStyle.fill;
       canvas.drawCircle(
         Offset(
           ball.position.dx - ball.radius * 0.35,
           ball.position.dy - ball.radius * 0.35,
         ),
         ball.radius * 0.25,
-        highlightPaint,
+        _highlightPaint,
       );
 
       // Outer delicate ring
-      final Paint borderPaint = Paint()
-        ..color = Colors.white.withValues(alpha: 0.6)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5;
-      canvas.drawCircle(ball.position, ball.radius, borderPaint);
+      canvas.drawCircle(ball.position, ball.radius, _borderPaint);
+    }
+
+    for (final pop in popEffects) {
+      final double alpha = (1.0 - pop.progress).clamp(0.0, 1.0);
+      _popPaint.color = pop.color.withValues(alpha: alpha * 0.7);
+      canvas.drawCircle(
+        pop.position,
+        pop.startRadius * (1.0 + pop.progress * 0.5),
+        _popPaint,
+      );
     }
   }
 
   @override
   bool shouldRepaint(covariant BallsPainter oldDelegate) {
-    return true; // Repaint on every tick
+    return true;
   }
 }

@@ -16,7 +16,7 @@ class FidgetSpinnerScreen extends StatefulWidget {
 }
 
 class _FidgetSpinnerScreenState extends State<FidgetSpinnerScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late Ticker _ticker;
   double _angle = 0.0;
   double _angularVelocity = 0.0;
@@ -30,15 +30,18 @@ class _FidgetSpinnerScreenState extends State<FidgetSpinnerScreen>
 
   // Audio
   bool _audioEnabled = false;
+  bool _isAppInBackground = false;
   final AudioPlayer _audioPlayer = AudioPlayer();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startTime = DateTime.now();
     _initAudio();
 
     _ticker = createTicker((_) {
+      if (_isAppInBackground) return;
       if (_angularVelocity.abs() > 0.001) {
         setState(() {
           _angle += _angularVelocity;
@@ -126,7 +129,31 @@ class _FidgetSpinnerScreenState extends State<FidgetSpinnerScreen>
 
   List<int> _int16ToBytes(int value) => [value & 0xFF, (value >> 8) & 0xFF];
 
+  Future<void> _pauseAudio() async {
+    try {
+      await _audioPlayer.pause();
+    } catch (_) {}
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _isAppInBackground = true;
+      _pauseAudio();
+    } else if (state == AppLifecycleState.resumed) {
+      _isAppInBackground = false;
+      _updateAudio();
+    }
+  }
+
   void _updateAudio() {
+    if (_isAppInBackground) {
+      _pauseAudio();
+      return;
+    }
     final speed = _angularVelocity.abs();
 
     if (_audioEnabled && speed > 0.02) {
@@ -154,6 +181,7 @@ class _FidgetSpinnerScreenState extends State<FidgetSpinnerScreen>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
     _audioPlayer.dispose();
     final double elapsedMinutes =
